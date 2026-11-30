@@ -38,7 +38,6 @@ from custom_components.theothergas.const import (
     CONF_VALUE_ON,
     DOMAIN,
     ENTITY_CONTROL_HOLD_AUTO,
-    SETPOINT_WRITES_MAX_PER_DAY,
 )
 from custom_components.theothergas.coordinator import CrowdergyCoordinator
 from custom_components.theothergas.state_mirror import DeviceStateMirror
@@ -385,31 +384,3 @@ async def test_slow_entity_then_foreign_value_still_pauses(hass: HomeAssistant):
 
     assert len(calls) == 1
     assert coord.state.local_override_until.get("d1", 0) > time.time()
-
-
-async def test_daily_setpoint_budget_blocks_after_24_writes(hass: HomeAssistant):
-    """Sollwert-Register der WP: höchstens SETPOINT_WRITES_MAX_PER_DAY
-    Writes je Entity und Tag; danach bleibt der Wert stehen und das
-    Gerät meldet write_breaker. Am nächsten Tag geht es weiter."""
-    coord = make_coordinator(hass, [_heating()])
-    for _ in range(SETPOINT_WRITES_MAX_PER_DAY):
-        assert coord._write_allowed("d1", WP) is True
-    assert coord._write_allowed("d1", WP) is False
-    assert "d1" in coord.state.write_breaker_devices
-    _day, count = coord.state.entity_day_write_counts[WP]
-    assert count == SETPOINT_WRITES_MAX_PER_DAY
-    coord.state.entity_day_write_counts[WP] = ("2000-01-01", count)
-    assert coord._write_allowed("d1", WP) is True
-    assert "d1" not in coord.state.write_breaker_devices
-
-
-async def test_daily_budget_ignores_non_setpoint_entities(hass: HomeAssistant):
-    """Schalter, Wallbox, Akku zählen nicht gegen das Tagesbudget."""
-    dev = _heating()
-    dev[CONF_ENTITY_CONTROL] = "switch.wp_boost"
-    dev[CONF_VALUE_ON] = ""
-    dev[CONF_VALUE_OFF] = ""
-    coord = make_coordinator(hass, [dev])
-    for _ in range(SETPOINT_WRITES_MAX_PER_DAY + 5):
-        assert coord._write_allowed("d1", "switch.wp_boost") is True
-    assert "switch.wp_boost" not in coord.state.entity_day_write_counts

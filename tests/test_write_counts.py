@@ -141,14 +141,22 @@ def _total_calls(mocks: dict[tuple[str, str], list]) -> int:
     return sum(len(calls) for calls in mocks.values())
 
 
+def _writes(channels: dict[str, int]) -> dict[str, int]:
+    """Nur die Schreibzähler — ohne die Wertwechsel-Zähler des
+    Tagesbudgets (`<kanal>_changes`, eigene Tests in
+    test_write_budget.py)."""
+    return {k: v for k, v in channels.items() if not k.endswith("_changes")}
+
+
 def _channels(coord: CrowdergyCoordinator, device_id: str) -> dict[str, int]:
     snap = coord.state.write_counts_snapshot(device_id)
-    return {} if snap is None else snap["channels"]
+    return {} if snap is None else _writes(snap["channels"])
 
 
 def _counted(coord: CrowdergyCoordinator) -> int:
     return sum(
-        sum(rec["channels"].values()) for rec in coord.state.write_counts.values()
+        sum(_writes(rec["channels"]).values())
+        for rec in coord.state.write_counts.values()
     )
 
 
@@ -315,7 +323,7 @@ async def test_every_control_domain_counts_one_control_write(
     assert len(mocks[(domain, service)]) == 1
     assert _total_calls(mocks) == 1
     assert coord.state.write_counts_snapshot("d1") == {
-        "day": _today(), "channels": {"control": 1},
+        "day": _today(), "channels": {"control": 1, "control_changes": 1},
     }
 
 
@@ -714,7 +722,9 @@ async def test_pv_follow_counts_starts_and_current_changes(hass: HomeAssistant):
     assert run.charging is True
     assert coord.state.write_counts_snapshot("wb") == {
         "day": _today(),
-        "channels": {"charge_current": 1, "charge_mode": 1},
+        "channels": {
+            "charge_current": 1, "charge_mode": 1, "charge_mode_changes": 1,
+        },
         "starts": 1,
         "current_changes": 0,
     }
@@ -729,7 +739,9 @@ async def test_pv_follow_counts_starts_and_current_changes(hass: HomeAssistant):
     assert [c.data["value"] for c in currents] == [9, 11]
     assert coord.state.write_counts_snapshot("wb") == {
         "day": _today(),
-        "channels": {"charge_current": 2, "charge_mode": 2},
+        "channels": {
+            "charge_current": 2, "charge_mode": 2, "charge_mode_changes": 1,
+        },
         "starts": 1,
         "current_changes": 1,
     }
@@ -744,7 +756,7 @@ async def test_pv_follow_counts_starts_and_current_changes(hass: HomeAssistant):
     # Stopp schreibt den Modus, ist aber weder Start noch Stromänderung.
     assert await coord._pv_follow_write_stop("wb") is True
     snap = coord.state.write_counts_snapshot("wb")
-    assert snap["channels"] == {"charge_current": 2, "charge_mode": 3}
+    assert _writes(snap["channels"]) == {"charge_current": 2, "charge_mode": 3}
     assert (snap["starts"], snap["current_changes"]) == (1, 1)
 
 
@@ -768,7 +780,9 @@ async def test_pv_follow_failed_start_is_not_a_start(hass: HomeAssistant):
     assert run.charging is False
     assert coord.state.write_counts_snapshot("wb") == {
         "day": _today(),
-        "channels": {"charge_current": 1, "charge_mode": 1},
+        "channels": {
+            "charge_current": 1, "charge_mode": 1, "charge_mode_changes": 1,
+        },
     }
 
 
@@ -842,7 +856,8 @@ async def test_berlin_day_change_starts_a_new_count(hass: HomeAssistant):
         await coord._apply_charge_mode("w1", "An", schedule_hold=False)
         await coord._apply_charge_mode("w1", "An", schedule_hold=False)
         assert coord.state.write_counts_snapshot("w1") == {
-            "day": "2026-11-23", "channels": {"charge_mode": 2},
+            "day": "2026-11-23",
+            "channels": {"charge_mode": 2, "charge_mode_changes": 1},
         }
 
         _FakeDatetime.current = datetime(2026, 11, 24, 0, 0, 30, tzinfo=berlin)
@@ -850,7 +865,8 @@ async def test_berlin_day_change_starts_a_new_count(hass: HomeAssistant):
 
     assert _total_calls(mocks) == 3
     assert coord.state.write_counts_snapshot("w1") == {
-        "day": "2026-11-24", "channels": {"charge_mode": 1},
+        "day": "2026-11-24",
+        "channels": {"charge_mode": 1, "charge_mode_changes": 1},
     }
 
 
@@ -893,7 +909,10 @@ async def test_payload_has_exactly_the_contract_shape(hass: HomeAssistant):
     field = _sent_payloads(coord)[-1]["write_counts"]
     assert field == {
         "day": _today(),
-        "channels": {"charge_phases": 1, "charge_current": 1, "charge_mode": 2},
+        "channels": {
+            "charge_phases": 1, "charge_current": 1, "charge_mode": 2,
+            "charge_mode_changes": 1,
+        },
         "starts": 1,
         "current_changes": 0,
     }
@@ -921,7 +940,7 @@ async def test_device_without_regulator_sends_no_regulator_counters(
     await coord._async_update_data()
 
     assert _sent_payloads(coord)[-1]["write_counts"] == {
-        "day": _today(), "channels": {"control": 1},
+        "day": _today(), "channels": {"control": 1, "control_changes": 1},
     }
 
 
@@ -986,7 +1005,7 @@ async def test_changed_counter_alone_reports_only_after_the_interval(
     coord._last_send_at["d1"] = time.time() - WRITE_COUNTS_REPORT_INTERVAL_S - 1
     await coord._async_update_data()
     assert coord._patch_telemetry_with_retry.await_count == 2
-    assert _sent_payloads(coord)[-1]["write_counts"]["channels"] == {"control": 2}
+    assert _writes(_sent_payloads(coord)[-1]["write_counts"]["channels"]) == {"control": 2}
 
 
 async def test_changed_counter_rides_along_a_patch_that_is_due_anyway(
@@ -1003,7 +1022,7 @@ async def test_changed_counter_rides_along_a_patch_that_is_due_anyway(
     await coord._async_update_data()
 
     assert coord._patch_telemetry_with_retry.await_count == 2
-    assert _sent_payloads(coord)[-1]["write_counts"]["channels"] == {"control": 2}
+    assert _writes(_sent_payloads(coord)[-1]["write_counts"]["channels"]) == {"control": 2}
 
 
 async def test_sent_snapshot_is_not_the_live_counter(hass: HomeAssistant):
@@ -1017,7 +1036,7 @@ async def test_sent_snapshot_is_not_the_live_counter(hass: HomeAssistant):
 
     await coord._apply_device_state("d1", True)
 
-    assert coord._last_sent_payload["d1"]["write_counts"]["channels"] == {
+    assert _writes(coord._last_sent_payload["d1"]["write_counts"]["channels"]) == {
         "control": 1,
     }
 
@@ -1102,6 +1121,7 @@ async def _mixed_scenario(hass: HomeAssistant, *, counting: bool):
     ])
     if not counting:
         coord._count_write = lambda *_a, **_k: None
+        coord._note_change = lambda *_a, **_k: None
         coord._count_regulator_action = lambda *_a, **_k: None
     coord.state.last_sse_event_at = time.time()
     for device_id in ("ww", "ac", "d1", "w1", "b1"):
@@ -1176,7 +1196,7 @@ async def test_mixed_scenario_counts_land_in_the_right_channels(
 ):
     log, coord = await _mixed_scenario(hass, counting=True)
 
-    assert {d: rec["channels"] for d, rec in coord.state.write_counts.items()} == {
+    assert {d: _writes(rec["channels"]) for d, rec in coord.state.write_counts.items()} == {
         "ww": {"control": 1, "eco": 1},
         "ac": {"control": 1},
         "d1": {"control": 2},
