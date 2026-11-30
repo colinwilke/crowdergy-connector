@@ -27,6 +27,7 @@ from .const import (
     CHARGE_MODE_HOLD_MAX_BACKOFF,
     COMMAND_LEASE_TTL_S,
     CONF_BATTERY_SETPOINT_INVERT_SIGN,
+    CONF_CHARGE_MODE_VALUE_LOCK,
     CONF_CHARGE_MODE_VALUE_SOLAR,
     CONF_DEVICE_ID,
     CONF_DEVICE_TYPE,
@@ -57,9 +58,9 @@ from .const import (
     LOCAL_OVERRIDE_GRACE_S,
     LOCAL_OVERRIDE_HOLD_S,
     OPT_CONSENT_REMOTE_CONTROL,
-    SETPOINT_WRITES_MAX_PER_DAY,
     SSE_STALE_THRESHOLD_S,
     WRITE_BREAKER_MAX_PER_HOUR,
+    WRITE_BUDGET_CHANGES_PER_DAY,
     is_temperature_control,
     temperature_control_value,
 )
@@ -87,6 +88,23 @@ BATTERY_SETPOINT_REGULATOR_CHANNELS: dict[str, str] = {
     "pv_follow": WRITE_CHANNEL_BATTERY_SETPOINT_PV_FOLLOW,
     "load_follow": WRITE_CHANNEL_BATTERY_SETPOINT_LOAD_FOLLOW,
 }
+# Kanäle mit Tagesbudget (Wertwechsel je Gerät und Berlin-Tag). Die
+# Wechsel stehen im Schreibzähler unter `<kanal>_changes`.
+WRITE_BUDGET_CHANNELS: tuple[str, ...] = (
+    WRITE_CHANNEL_CONTROL,
+    WRITE_CHANNEL_COOL_CONTROL,
+    WRITE_CHANNEL_ECO,
+    WRITE_CHANNEL_CHARGE_MODE,
+    WRITE_CHANNEL_BATTERY_MODE,
+)
+WRITE_CHANGES_SUFFIX = "_changes"
+# Sperrende Kanäle: `<kanal>_paused` steht auf 1, sobald der Kanal heute
+# in den sicheren Zustand gegangen ist und bis Mitternacht pausiert.
+WRITE_BUDGET_LOCKING_CHANNELS: tuple[str, ...] = (
+    WRITE_CHANNEL_CHARGE_MODE,
+    WRITE_CHANNEL_BATTERY_MODE,
+)
+WRITE_PAUSED_SUFFIX = "_paused"
 WRITE_CHANNELS: tuple[str, ...] = (
     WRITE_CHANNEL_CONTROL,
     WRITE_CHANNEL_COOL_CONTROL,
@@ -98,6 +116,8 @@ WRITE_CHANNELS: tuple[str, ...] = (
     WRITE_CHANNEL_BATTERY_SETPOINT,
     WRITE_CHANNEL_BATTERY_SETPOINT_PV_FOLLOW,
     WRITE_CHANNEL_BATTERY_SETPOINT_LOAD_FOLLOW,
+    *(c + WRITE_CHANGES_SUFFIX for c in WRITE_BUDGET_CHANNELS),
+    *(c + WRITE_PAUSED_SUFFIX for c in WRITE_BUDGET_LOCKING_CHANNELS),
 )
 
 
@@ -592,6 +612,23 @@ class CommandDispatcherMixin:
             )
             return False
         domain = entity_id.split(".", 1)[0]
+        # Tagesbudget der Moduswechsel (nur Wallbox): der Wechsel über
+        # dem Budget wird durch einen Write in den sicheren Modus
+        # ersetzt; danach bis Mitternacht nur noch dieser Modus.
+        # Mit AI aus kommt hier nur ein Hand-Befehl an — der geht immer.
+        if dev.get(CONF_DEVICE_TYPE) == "wallbox" and not self._ai_off(device_id):
+            safe_mode = self._wallbox_safe_mode(dev)
+            gate = self._budget_gate(
+                device_id, WRITE_CHANNEL_CHARGE_MODE, mode, safe_mode,
+            )
+            if gate != "write":
+                if gate == "trip":
+                    self._cancel_charge_mode_hold(device_id)
+                    if safe_mode is not None:
+                        await self._apply_charge_mode(
+                            device_id, safe_mode, schedule_hold=False,
+                        )
+                return False
         # (#136) Schreib-Circuit-Breaker — EIN Zähl-Tick je Apply
         # (Phase/Strom/Modus zählen als ein Kommando; sie feuern nur
         # gemeinsam). Getrippt → gar nichts schreiben.
@@ -719,6 +756,7 @@ class CommandDispatcherMixin:
                 # gleiche Bezugsgroesse wie beim entity_control, damit die
                 # Wirkungs-Kontrolle fuer ALLE Geraetetypen dieselbe ist.
                 self.state.last_written_value[device_id] = str(mode)
+                self._note_change(device_id, WRITE_CHANNEL_CHARGE_MODE, mode)
                 self._count_write(device_id, WRITE_CHANNEL_CHARGE_MODE)
                 await self.hass.services.async_call(
                     domain, "select_option",
@@ -746,6 +784,7 @@ class CommandDispatcherMixin:
                     entity_id, domain, value, device_id=device_id,
                 )
                 self.state.last_written_value[device_id] = str(value)
+                self._note_change(device_id, WRITE_CHANNEL_CHARGE_MODE, mode)
                 self._count_write(device_id, WRITE_CHANNEL_CHARGE_MODE)
                 await self.hass.services.async_call(
                     domain, "set_value",
@@ -1227,6 +1266,91 @@ class CommandDispatcherMixin:
         except Exception:
             _LOGGER.debug("regulator counter failed for %s/%s", device_id, key)
 
+    # ── Tagesbudget der Wertwechsel ──────────────────────────
+
+    def _note_change(self, device_id: str | None, channel: str, value: Any) -> None:
+        """Steht vor dem `_count_write` eines Budget-Kanals: zählt den
+        Write als Wertwechsel (`<kanal>_changes`), wenn `value` nicht der
+        zuletzt auf diesem Kanal geschriebene Wert ist. Das Wiederholen
+        desselben Werts zählt nicht. Beim Erreichen des Budgets eine
+        WARNING — entschieden wird hier nichts (die Sperre der Wallbox-/
+        Akku-Kanäle sitzt in `_budget_gate`), ein Fehler wird geschluckt."""
+        if not device_id:
+            return
+        try:
+            key = (device_id, channel)
+            text = str(value)
+            if self.state.budget_last_value.get(key) == text:
+                return
+            self.state.budget_last_value[key] = text
+            day = datetime.now(_BERLIN).date().isoformat()
+            name = channel + WRITE_CHANGES_SUFFIX
+            self.state.count_write(device_id, name, day)
+            if (
+                self.state.write_count(device_id, name, day)
+                == WRITE_BUDGET_CHANGES_PER_DAY
+            ):
+                _LOGGER.warning(
+                    "write budget reached for device %s, channel %s: %d "
+                    "value changes today.",
+                    device_id, channel, WRITE_BUDGET_CHANGES_PER_DAY,
+                )
+        except Exception:  # das Budget-Zählen darf keinen Write kosten
+            _LOGGER.debug("change counter failed for %s/%s", device_id, channel)
+
+    def _budget_gate(
+        self, device_id: str, channel: str, value: Any, safe_value: str | None,
+    ) -> str:
+        """Tagesbudget eines sperrenden Kanals (Wallbox-Lademodus,
+        Akku-Modus) für einen beabsichtigten Write von `value`:
+
+          * "write" — schreiben wie gewohnt (Budget frei, eine
+            Wiederholung, oder der Write führt in den sicheren Zustand);
+          * "trip"  — dieser Wechsel überschreitet das Budget: der Kanal
+            ist ab jetzt bis Mitternacht gesperrt, der Aufrufer schreibt
+            einmal den sicheren Zustand;
+          * "blocked" — der Kanal ist heute schon gesperrt.
+
+        Ein Write in den sicheren Zustand wird nie abgewiesen."""
+        key = (device_id, channel)
+        day = datetime.now(_BERLIN).date().isoformat()
+        text = str(value)
+        if safe_value is not None and text == str(safe_value):
+            return "write"
+        if self.state.budget_locked.get(key) == day:
+            return "blocked"
+        self.state.budget_locked.pop(key, None)
+        if self.state.budget_last_value.get(key) == text:
+            return "write"
+        changes = self.state.write_count(
+            device_id, channel + WRITE_CHANGES_SUFFIX, day,
+        )
+        if changes < WRITE_BUDGET_CHANGES_PER_DAY:
+            return "write"
+        self.state.budget_locked[key] = day
+        try:  # Meldung fürs Backend; darf die Sperre nie kosten
+            self.state.count_write(device_id, channel + WRITE_PAUSED_SUFFIX, day)
+        except Exception:
+            _LOGGER.debug("pause marker failed for %s/%s", device_id, channel)
+        _LOGGER.warning(
+            "write budget exhausted for device %s, channel %s: %d value "
+            "changes today — %s, then no further change until midnight.",
+            device_id, channel, changes,
+            f"writing the safe state {safe_value!r} once"
+            if safe_value is not None else "no safe state mapped",
+        )
+        return "trip"
+
+    @staticmethod
+    def _wallbox_safe_mode(dev: dict[str, Any]) -> str | None:
+        """Sicherer Lademodus einer Wallbox bei erschöpftem Budget: Solar,
+        ohne gemappten Solar-Modus Sperren; ohne beides keiner."""
+        return (
+            (dev.get(CONF_CHARGE_MODE_VALUE_SOLAR, "") or "")
+            or (dev.get(CONF_CHARGE_MODE_VALUE_LOCK, "") or "")
+            or None
+        )
+
     # ── Sicherheitsbündel #135/#136/#140 ────────────────────
 
     def _write_allowed(self, device_id: str, entity_id: str) -> bool:
@@ -1241,36 +1365,8 @@ class CommandDispatcherMixin:
 
         Stempelt zugleich `last_own_write_at[entity_id]` — die
         Referenz, mit der der AUTO-Hold (#140) eigenen Drift von einem
-        Nutzer-Eingriff trennt.
-
-        (#341) Zusätzlich ein Tagesbudget für Sollwert-Register von
-        Heizung/Warmwasser (`_is_setpoint_register`): höchstens
-        SETPOINT_WRITES_MAX_PER_DAY je Entity und Berlin-Tag — diese
-        Register sitzen in der WP-Steuerung und verschleißen. Ist es
-        erschöpft, bleibt der letzte Wert stehen und das Gerät meldet
-        `write_breaker`, bis der Tag wechselt."""
+        Nutzer-Eingriff trennt."""
         now = time.time()
-        if self._is_setpoint_register(device_id, entity_id):
-            day = datetime.now(_BERLIN).date().isoformat()
-            d_day, d_count = self.state.entity_day_write_counts.get(
-                entity_id, (day, 0)
-            )
-            if d_day != day:
-                d_day, d_count = day, 0
-            if d_count >= SETPOINT_WRITES_MAX_PER_DAY:
-                if entity_id not in self.state.day_budget_logged:
-                    self.state.day_budget_logged.add(entity_id)
-                    _LOGGER.warning(
-                        "setpoint write budget exhausted for %s (device "
-                        "%s): %d writes today — keeping the last value "
-                        "until midnight to spare the heat pump's "
-                        "controller memory.",
-                        entity_id, device_id, SETPOINT_WRITES_MAX_PER_DAY,
-                    )
-                self.state.write_breaker_devices[device_id] = now
-                return False
-            self.state.entity_day_write_counts[entity_id] = (d_day, d_count + 1)
-            self.state.day_budget_logged.discard(entity_id)
         window_start, count = self.state.entity_write_counts.get(
             entity_id, (now, 0)
         )
@@ -1299,8 +1395,7 @@ class CommandDispatcherMixin:
     def _is_setpoint_register(self, device_id: str, entity_id: str) -> bool:
         """(#341) Ist `entity_id` ein Sollwert-Register der WP-Steuerung —
         die Steuer-Entity im Temperatur-Modus oder der ECO-Sollwert einer
-        Heizung/eines Warmwassers? Nur diese zählen gegen das
-        Tagesbudget; Schalter, Wallbox und Akku nicht."""
+        Heizung/eines Warmwassers?"""
         dev = next(
             (d for d in self.devices if d.get(CONF_DEVICE_ID) == device_id),
             None,
@@ -1322,7 +1417,7 @@ class CommandDispatcherMixin:
 
     def _is_temperature_setpoint(self, device_id: str, entity_id: str) -> bool:
         """Is `entity_id` a temperature setpoint of a heating / hot-water
-        device — a setpoint register in the sense of the day budget, or
+        device — a setpoint register of the heat pump's controller, or
         the control entity as a `number` / `input_number`?"""
         if self._is_setpoint_register(device_id, entity_id):
             return True
@@ -1639,6 +1734,7 @@ class CommandDispatcherMixin:
                 return
             try:
                 # Der Kühl-Modus geht auf die Steuer-Entity selbst.
+                self._note_change(device_id, WRITE_CHANNEL_CONTROL, mode)
                 self._count_write(device_id, WRITE_CHANNEL_CONTROL)
                 await self.hass.services.async_call(
                     "climate", "set_hvac_mode",
@@ -1712,6 +1808,21 @@ class CommandDispatcherMixin:
             )
             return False
 
+        # Tagesbudget der Moduswechsel: der Wechsel nach Aktiv über dem
+        # Budget wird durch einen Write nach Passiv ersetzt; danach
+        # bleibt der Akku bis Mitternacht passiv.
+        # Mit AI aus kommt hier nur ein Hand-Befehl an — der geht immer.
+        gate = "write" if self._ai_off(device_id) else self._budget_gate(
+            device_id, WRITE_CHANNEL_BATTERY_MODE,
+            passive_val if mode == "passive" else active_val, passive_val,
+        )
+        if gate != "write":
+            if gate == "trip":
+                self._stop_battery_pv_follow(device_id, reason="Tagesbudget")
+                self._stop_battery_load_follow(device_id, reason="Tagesbudget")
+                await self._apply_battery_setpoint(device_id, "passive", 0.0)
+            return False
+
         if not self._write_allowed(device_id, mode_entity):  # (#136)
             return False
 
@@ -1723,6 +1834,9 @@ class CommandDispatcherMixin:
                     device_id, current_mode, passive_val,
                 )
                 try:
+                    self._note_change(
+                        device_id, WRITE_CHANNEL_BATTERY_MODE, passive_val,
+                    )
                     self._count_write(device_id, WRITE_CHANNEL_BATTERY_MODE)
                     await self.hass.services.async_call(
                         mode_entity.split(".", 1)[0], "select_option",
@@ -1793,6 +1907,9 @@ class CommandDispatcherMixin:
                 device_id, current_mode, active_val,
             )
             try:
+                self._note_change(
+                    device_id, WRITE_CHANNEL_BATTERY_MODE, active_val,
+                )
                 self._count_write(device_id, WRITE_CHANNEL_BATTERY_MODE)
                 await self.hass.services.async_call(
                     mode_entity.split(".", 1)[0], "select_option",
@@ -1951,6 +2068,7 @@ class CommandDispatcherMixin:
                         "on", "true", "1", "yes", "an",
                     )
                     service = "turn_on" if want_on else "turn_off"
+                self._note_change(device_id, channel, service)
                 self._count_write(device_id, channel)
                 await self.hass.services.async_call(
                     domain, service, {"entity_id": entity_id}, blocking=True,
@@ -1972,6 +2090,7 @@ class CommandDispatcherMixin:
                     entity_id, domain, float(raw_value),
                     device_id=device_id,
                 )
+                self._note_change(device_id, channel, number_value)
                 self._count_write(device_id, channel)
                 await self.hass.services.async_call(
                     domain, "set_value",
@@ -1979,6 +2098,7 @@ class CommandDispatcherMixin:
                     blocking=True,
                 )
             elif domain in ("select", "input_select"):
+                self._note_change(device_id, channel, raw_value)
                 self._count_write(device_id, channel)
                 await self.hass.services.async_call(
                     domain, "select_option",
@@ -1999,6 +2119,7 @@ class CommandDispatcherMixin:
                         entity_id, domain, float(raw_value),
                         device_id=device_id,
                     )
+                    self._note_change(device_id, channel, temperature)
                     self._count_write(device_id, channel)
                     await self.hass.services.async_call(
                         domain, "set_temperature",
@@ -2006,6 +2127,7 @@ class CommandDispatcherMixin:
                         blocking=True,
                     )
                 elif domain == "climate":
+                    self._note_change(device_id, channel, raw_value)
                     self._count_write(device_id, channel)
                     await self.hass.services.async_call(
                         domain, "set_hvac_mode",
@@ -2019,6 +2141,7 @@ class CommandDispatcherMixin:
                     # "electric" / "off" — the user maps these via
                     # value_on / value_off in the device_values step just
                     # like with climate.
+                    self._note_change(device_id, channel, raw_value)
                     self._count_write(device_id, channel)
                     await self.hass.services.async_call(
                         domain, "set_operation_mode",
@@ -2145,6 +2268,7 @@ class CommandDispatcherMixin:
             )
         self._note_own_value(eco_entity, value, before=actual, written=True)
         try:
+            self._note_change(device_id, WRITE_CHANNEL_ECO, value)
             self._count_write(device_id, WRITE_CHANNEL_ECO)
             await self.hass.services.async_call(
                 domain, service, data, blocking=True,

@@ -147,13 +147,14 @@ class DeviceStateMirror:
         default_factory=dict
     )
 
-    # (#341) Tagesbudget der Sollwert-Register: Entity →
-    # (Berlin-Datum ISO, Writes an diesem Tag); dazu, für welche Entity
-    # die Erschöpfung heute schon geloggt wurde.
-    entity_day_write_counts: dict[str, tuple[str, int]] = field(
-        default_factory=dict
-    )
-    day_budget_logged: set[str] = field(default_factory=set)
+    # Tagesbudget der Wertwechsel: (device_id, Kanal) → zuletzt
+    # geschriebener Wert (überlebt den Tageswechsel — derselbe Wert am
+    # nächsten Morgen ist kein Wechsel). Die Anzahl der Wechsel des Tages
+    # steht im Schreibzähler unter `<kanal>_changes`.
+    budget_last_value: dict[tuple[str, str], str] = field(default_factory=dict)
+    # (device_id, Kanal) → Berlin-Datum, an dem der Kanal gesperrt wurde
+    # (nur `charge_mode` der Wallbox und `battery_mode`).
+    budget_locked: dict[tuple[str, str], str] = field(default_factory=dict)
 
     # Schreibzähler je Gerät und Berlin-Kalendertag (rein beobachtend,
     # kein Budget, kein Guard): device_id → {"day": ISO-Datum,
@@ -174,6 +175,13 @@ class DeviceStateMirror:
         """Einen abgesetzten Service-Call auf `channel` zählen."""
         channels = self._write_count_record(device_id, day)["channels"]
         channels[channel] = channels.get(channel, 0) + 1
+
+    def write_count(self, device_id: str, channel: str, day: str) -> int:
+        """Tagesstand eines Kanals (0, wenn heute nichts gezählt ist)."""
+        rec = self.write_counts.get(device_id)
+        if rec is None or rec.get("day") != day:
+            return 0
+        return int(rec["channels"].get(channel, 0))
 
     def count_regulator_action(self, device_id: str, key: str, day: str) -> None:
         """Eine geschriebene Aktion des lokalen PV-Reglers zählen

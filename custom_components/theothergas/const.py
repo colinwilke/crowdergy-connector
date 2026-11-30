@@ -475,13 +475,22 @@ COMMAND_LEASE_TTL_S = 900
 # (der 2026-06-Piep-Storm lag bei >1000/h).
 WRITE_BREAKER_MAX_PER_HOUR = 500
 
-# (#341) Tagesbudget für Sollwert-Register der WP-Steuerung (Steuer-
-# Entity im Temperatur-Modus + ECO-Sollwert von Heizung/Warmwasser): je
-# Entity höchstens so viele Writes pro Berlin-Tag. Hintergrund: die
-# Register sitzen in der WP-Steuerung (Stiebel ISG u. a.); Angaben zur
-# Zyklenfestigkeit reichen bis hinunter auf ~10.000. Der Raum-Sollwert
-# ändert sich nur bei Heizlauf-Wechseln und ≥ 1 K, das reicht im Alltag.
-SETPOINT_WRITES_MAX_PER_DAY = 24
+# Tagesbudget für Wertwechsel je Gerät und Kanal (Berlin-Tag). Gegen
+# das Budget zählt nur ein Write mit einem NEUEN Wert — das Wiederholen
+# desselben Werts (Hold, „immer“) steht im Schreibzähler, aber nicht im
+# Budget. Hintergrund: Sollwert-Register sitzen in der Gerätesteuerung
+# (Stiebel ISG u. a.); Angaben zur Zyklenfestigkeit reichen bis hinunter
+# auf ~10.000.
+#   * Heizung / Warmwasser / Klima (`control`, `cool_control`, `eco`):
+#     das Budget meldet nur (WARNING + Zähler `<kanal>_changes`),
+#     geschrieben wird weiter — eine Wärmepumpe hat keinen sicheren
+#     Zustand, in dem sie bis Mitternacht stehen bleiben dürfte.
+#   * Wallbox-Lademodus und Akku-Modus (`charge_mode`, `battery_mode`):
+#     der Wechsel über dem Budget wird durch EINEN Write in den sicheren
+#     Zustand ersetzt (Wallbox: Solar, sonst Sperren; Akku: Passiv);
+#     danach bis Mitternacht nur noch Writes in diesen Zustand.
+#   * Ausgenommen: Akku-Sollwert, Wallbox-Ladestrom und -Phasen.
+WRITE_BUDGET_CHANGES_PER_DAY = 24
 
 # Manuelle Übersteuerung: erkennt der AUTO-Hold
 # einen Drift, der NICHT von uns stammt (kein eigener Service-Call auf

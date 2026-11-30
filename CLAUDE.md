@@ -172,9 +172,18 @@ Kuration bleiben im Backend, Box-Know-how im privaten Box-Repo.
   das Backend-Feld `room_setpoint_c` den `value_on` auf Steuer-Entity +
   ECO-Spiegel (`room_setpoint_control`, gilt nur für den laufenden
   Heizlauf; bei AUS ignoriert, AUS = `value_off`). Einen Vorlauf schreibt
-  der Connector nie — den regelt die WP nach Heizkurve. Sollwert-Register
-  (Temperatur-Modus-Steuer-Entity + ECO von heating/warmwater) haben ein
-  Tagesbudget `SETPOINT_WRITES_MAX_PER_DAY` (24) in `_write_allowed`.
+  der Connector nie — den regelt die WP nach Heizkurve.
+- **Tagesbudget = Wertwechsel, nicht Writes:** je Gerät und Kanal
+  `WRITE_BUDGET_CHANGES_PER_DAY` (24) Wechsel pro Berlin-Tag; das
+  Wiederholen desselben Werts zählt nicht. Vor dem `_count_write` eines
+  Budget-Kanals steht `_note_change(device_id, <Kanal>, <Wert>)` (Zähler
+  `<kanal>_changes` in `write_counts`). Heizung/Warmwasser/Klima melden
+  nur und schreiben weiter (kein sicherer Zustand). Wallbox-Lademodus und
+  Akku-Modus (`_budget_gate`): der Wechsel über dem Budget wird durch
+  einen Write in den sicheren Zustand ersetzt (Solar, sonst Sperren;
+  Akku Passiv; `<kanal>_paused` = 1), danach Pause bis Mitternacht — ein
+  Write in den sicheren Zustand und ein Hand-Befehl bei AI aus gehen
+  immer. Ausgenommen: Akku-Sollwert, Ladestrom, Phasen.
 - **Clamp und Vergleich sind eine Einheit:** jeder numerische Write wird
   gegen die Grenzen der Ziel-Entity geklemmt (`_clamp_write_value`, loggt
   WARNING), und Idempotenz-Guard/Hold/Readback vergleichen gegen den
