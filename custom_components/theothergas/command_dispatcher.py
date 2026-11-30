@@ -98,6 +98,13 @@ WRITE_BUDGET_CHANNELS: tuple[str, ...] = (
     WRITE_CHANNEL_BATTERY_MODE,
 )
 WRITE_CHANGES_SUFFIX = "_changes"
+# Sperrende Kanäle: `<kanal>_paused` steht auf 1, sobald der Kanal heute
+# in den sicheren Zustand gegangen ist und bis Mitternacht pausiert.
+WRITE_BUDGET_LOCKING_CHANNELS: tuple[str, ...] = (
+    WRITE_CHANNEL_CHARGE_MODE,
+    WRITE_CHANNEL_BATTERY_MODE,
+)
+WRITE_PAUSED_SUFFIX = "_paused"
 WRITE_CHANNELS: tuple[str, ...] = (
     WRITE_CHANNEL_CONTROL,
     WRITE_CHANNEL_COOL_CONTROL,
@@ -110,6 +117,7 @@ WRITE_CHANNELS: tuple[str, ...] = (
     WRITE_CHANNEL_BATTERY_SETPOINT_PV_FOLLOW,
     WRITE_CHANNEL_BATTERY_SETPOINT_LOAD_FOLLOW,
     *(c + WRITE_CHANGES_SUFFIX for c in WRITE_BUDGET_CHANNELS),
+    *(c + WRITE_PAUSED_SUFFIX for c in WRITE_BUDGET_LOCKING_CHANNELS),
 )
 
 
@@ -1320,6 +1328,10 @@ class CommandDispatcherMixin:
         if changes < WRITE_BUDGET_CHANGES_PER_DAY:
             return "write"
         self.state.budget_locked[key] = day
+        try:  # Meldung fürs Backend; darf die Sperre nie kosten
+            self.state.count_write(device_id, channel + WRITE_PAUSED_SUFFIX, day)
+        except Exception:
+            _LOGGER.debug("pause marker failed for %s/%s", device_id, channel)
         _LOGGER.warning(
             "write budget exhausted for device %s, channel %s: %d value "
             "changes today — %s, then no further change until midnight.",

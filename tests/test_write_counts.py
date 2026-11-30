@@ -274,7 +274,17 @@ def test_mirror_snapshot_is_a_copy():
 
 def test_channel_names_follow_the_contract_and_are_reexported():
     channels = dispatcher_mod.WRITE_CHANNELS
-    assert len(channels) == len(set(channels)) <= 16
+    assert len(channels) == len(set(channels))
+    # Das Backend nimmt je Gerät höchstens 16 Kanäle an. Kein Gerätetyp
+    # schreibt auf alle: gezählt wird je Typ der schlechteste Fall.
+    per_type = {
+        "thermal": ("control", "cool_control", "eco"),
+        "wallbox": ("charge_mode", "charge_current", "charge_phases"),
+        "battery": ("battery_mode", "battery_setpoint", "charge_mode"),
+    }
+    for roles in per_type.values():
+        mine = [c for c in channels if c.startswith(roles)]
+        assert len(mine) <= 16, mine
     for name in channels:
         assert _CHANNEL_RE.match(name), name
         assert name not in _RESERVED

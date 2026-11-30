@@ -181,9 +181,9 @@ Kuration bleiben im Backend, Box-Know-how im privaten Box-Repo.
   nur und schreiben weiter (kein sicherer Zustand). Wallbox-Lademodus und
   Akku-Modus (`_budget_gate`): der Wechsel über dem Budget wird durch
   einen Write in den sicheren Zustand ersetzt (Solar, sonst Sperren;
-  Akku Passiv), danach Pause bis Mitternacht — ein Write in den sicheren
-  Zustand und ein Hand-Befehl bei AI aus gehen immer. Ausgenommen:
-  Akku-Sollwert, Ladestrom, Phasen.
+  Akku Passiv; `<kanal>_paused` = 1), danach Pause bis Mitternacht — ein
+  Write in den sicheren Zustand und ein Hand-Befehl bei AI aus gehen
+  immer. Ausgenommen: Akku-Sollwert, Ladestrom, Phasen.
 - **Clamp und Vergleich sind eine Einheit:** jeder numerische Write wird
   gegen die Grenzen der Ziel-Entity geklemmt (`_clamp_write_value`, loggt
   WARNING), und Idempotenz-Guard/Hold/Readback vergleichen gegen den

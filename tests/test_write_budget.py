@@ -133,6 +133,8 @@ async def test_wallbox_goes_to_solar_once_then_pauses(hass: HomeAssistant):
     assert await coord._apply_charge_mode("w1", "Power") is False
     assert _modes(log)[before:] == ["Solar"]
     assert "w1" not in coord.state.held_charge_mode
+    snap = coord.state.write_counts_snapshot("w1")["channels"]
+    assert snap["charge_mode_paused"] == 1
 
     # Danach: kein weiterer Wechsel, auch kein Strom-/Phasen-Write.
     assert await coord._apply_charge_mode(
@@ -140,6 +142,9 @@ async def test_wallbox_goes_to_solar_once_then_pauses(hass: HomeAssistant):
     ) is False
     assert await coord._apply_charge_mode("w1", "Lock") is False
     assert len(log) == before + 1
+    # Die Pause wird einmal gemeldet, nicht je abgewiesenem Befehl.
+    snap = coord.state.write_counts_snapshot("w1")["channels"]
+    assert snap["charge_mode_paused"] == 1
 
 
 async def test_write_toward_the_safe_mode_is_never_blocked(hass: HomeAssistant):
