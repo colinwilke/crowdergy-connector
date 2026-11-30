@@ -188,7 +188,9 @@ Kuration bleiben im Backend, Box-Know-how im privaten Box-Repo.
   Aussage.
 - **Schreibzähler (rein beobachtend):** vor jedem `services.async_call`
   steht `_count_write(device_id, <Kanal>)` — Kanal = Rollenname aus
-  `WRITE_CHANNELS`, nie eine Entity-ID; neue Schreibstellen nur in
+  `WRITE_CHANNELS`, nie eine Entity-ID (`battery_setpoint_pv_follow` /
+  `_load_follow` sind Teilmengen von `battery_setpoint`: Nachregeln der
+  lokalen Regler); neue Schreibstellen nur in
   `command_dispatcher.py` (Wächter: `tests/test_write_counts.py`). Der
   Zähler entscheidet nichts und darf nie einen Write kosten. Der
   Tagesstand geht als kumulatives `write_counts` im Telemetrie-PATCH mit
