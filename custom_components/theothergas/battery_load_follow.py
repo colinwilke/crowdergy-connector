@@ -292,7 +292,9 @@ class BatteryLoadFollowMixin:
             device_id, run.setpoint_kw, target, d_txt,
         )
         mode = "discharge" if target > 0.0 else "freeze"
-        ok = await self._apply_battery_setpoint(device_id, mode, -target)
+        ok = await self._apply_battery_setpoint(
+            device_id, mode, -target, regulator="load_follow",
+        )
         if not ok:
             run.retry_at = now + BATTERY_LOAD_FOLLOW_WRITE_RETRY_S
             return

@@ -787,7 +787,12 @@ async def test_battery_pv_follow_counts_setpoint_writes(hass: HomeAssistant):
     await coord._battery_pv_follow_tick("bat", run, time.time())
 
     assert len(setpoints) == 2
-    assert _channels(coord, "bat") == {"battery_setpoint": 2, "battery_mode": 1}
+    # Der Start-Setpoint ist ein Solver-Kommando, das Nachregeln zählt
+    # zusätzlich im Teil-Zähler des Reglers.
+    assert _channels(coord, "bat") == {
+        "battery_setpoint": 2, "battery_setpoint_pv_follow": 1,
+        "battery_mode": 1,
+    }
 
 
 async def test_battery_load_follow_counts_setpoint_writes(hass: HomeAssistant):
@@ -807,7 +812,9 @@ async def test_battery_load_follow_counts_setpoint_writes(hass: HomeAssistant):
         await coord._battery_load_follow_tick("bat", run, t0 + i * blf.STEP)
 
     assert _channels(coord, "bat") == {
-        "battery_setpoint": len(setpoints), "battery_mode": 1,
+        "battery_setpoint": len(setpoints),
+        "battery_setpoint_load_follow": len(setpoints) - 1,
+        "battery_mode": 1,
     }
     assert len(setpoints) >= 2
 

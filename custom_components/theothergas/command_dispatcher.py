@@ -78,6 +78,15 @@ WRITE_CHANNEL_CHARGE_CURRENT = "charge_current"
 WRITE_CHANNEL_CHARGE_PHASES = "charge_phases"
 WRITE_CHANNEL_BATTERY_MODE = "battery_mode"
 WRITE_CHANNEL_BATTERY_SETPOINT = "battery_setpoint"
+# Teilmengen von `battery_setpoint`: Schreibzugriffe, die ein lokaler
+# Regler ausgelöst hat (Nachregeln zwischen zwei Solver-Ticks). Der Rest
+# von `battery_setpoint` sind Solver-Kommandos.
+WRITE_CHANNEL_BATTERY_SETPOINT_PV_FOLLOW = "battery_setpoint_pv_follow"
+WRITE_CHANNEL_BATTERY_SETPOINT_LOAD_FOLLOW = "battery_setpoint_load_follow"
+BATTERY_SETPOINT_REGULATOR_CHANNELS: dict[str, str] = {
+    "pv_follow": WRITE_CHANNEL_BATTERY_SETPOINT_PV_FOLLOW,
+    "load_follow": WRITE_CHANNEL_BATTERY_SETPOINT_LOAD_FOLLOW,
+}
 WRITE_CHANNELS: tuple[str, ...] = (
     WRITE_CHANNEL_CONTROL,
     WRITE_CHANNEL_COOL_CONTROL,
@@ -87,6 +96,8 @@ WRITE_CHANNELS: tuple[str, ...] = (
     WRITE_CHANNEL_CHARGE_PHASES,
     WRITE_CHANNEL_BATTERY_MODE,
     WRITE_CHANNEL_BATTERY_SETPOINT,
+    WRITE_CHANNEL_BATTERY_SETPOINT_PV_FOLLOW,
+    WRITE_CHANNEL_BATTERY_SETPOINT_LOAD_FOLLOW,
 )
 
 
@@ -1646,7 +1657,8 @@ class CommandDispatcherMixin:
         )
 
     async def _apply_battery_setpoint(
-        self, device_id: str, mode: str, setpoint_kw: float
+        self, device_id: str, mode: str, setpoint_kw: float,
+        *, regulator: str | None = None,
     ) -> bool:
         """Phase 3 Option D: Battery-Dispatch via 2 HA-
         Entities — Lademodus-Select (Aktiv/Passiv) + Power-Setpoint-
@@ -1670,6 +1682,11 @@ class CommandDispatcherMixin:
         CN-1: zentrales Consent-Gate, alle Caller cloud-getrieben
         (SSE command-Frame, AI-off-Übergabe aus dem SSE-Dispatch) —
         siehe `_remote_control_allowed`.
+
+        `regulator` ("pv_follow" / "load_follow"): der Aufruf stammt aus
+        dem Nachregeln eines lokalen Reglers, nicht aus einem
+        Solver-Kommando. Ändert nichts am Schreiben — ein Setpoint-Write
+        wird nur zusätzlich im Teil-Zähler des Reglers gezählt.
 
         Returns True, wenn der Zielzustand steht (geschrieben oder schon
         da), sonst False (backend#401: der PV-Regler wiederholt dann).
@@ -1746,6 +1763,11 @@ class CommandDispatcherMixin:
                     device_id, setpoint_entity, target_w, mode, invert,
                 )
                 try:
+                    if regulator in BATTERY_SETPOINT_REGULATOR_CHANNELS:
+                        self._count_write(
+                            device_id,
+                            BATTERY_SETPOINT_REGULATOR_CHANNELS[regulator],
+                        )
                     self._count_write(device_id, WRITE_CHANNEL_BATTERY_SETPOINT)
                     await self.hass.services.async_call(
                         setpoint_entity.split(".", 1)[0], "set_value",
