@@ -10,7 +10,9 @@ from pytest_homeassistant_custom_component.common import async_mock_service
 from custom_components.theothergas.battery_load_follow import (
     BATTERY_LOAD_FOLLOW_AVG_S,
     BATTERY_LOAD_FOLLOW_INTERVAL_S,
+    BATTERY_LOAD_FOLLOW_MIN_WRITE_INTERVAL_S,
     BATTERY_LOAD_FOLLOW_REFRESH_TIMEOUT_S,
+    BATTERY_LOAD_FOLLOW_WRITE_STEP_KW,
     BatteryLoadFollowParams,
     BatteryLoadFollowRun,
     battery_deficit_kw,
@@ -88,14 +90,38 @@ def test_single_sample_never_moves_the_setpoint():
 
 def test_follows_a_lasting_lower_load_down():
     run = _run()
-    out = _feed(run, [0.7] * 5)
-    assert out[-1] == 0.7
+    out = _feed(run, [0.5] * 5)
+    assert out[-1] == 0.5
 
 
 def test_never_above_the_commanded_setpoint():
-    run = _run(setpoint_kw=0.6)
+    run = _run(setpoint_kw=0.5)
     out = _feed(run, [3.0] * 5)
     assert out[-1] == 0.85  # max_kw 0,87 auf dem 0,05-Raster
+
+
+def test_small_changes_do_not_write():
+    """Schreibverschleiß (backend#388): unter einem Schritt bleibt der
+    Sollwert stehen — in beide Richtungen."""
+    assert BATTERY_LOAD_FOLLOW_WRITE_STEP_KW == 0.3
+    assert _feed(_run(), [0.6] * 8) == [None] * 8           # 0,85 → 0,6
+    assert _feed(_run(setpoint_kw=0.6), [3.0] * 8) == [None] * 8  # → 0,85
+
+
+def test_minimum_interval_between_regulator_writes():
+    """Nach einem Write wartet der Regler den Mindestabstand ab; das
+    Anhalten auf 0 schreibt trotzdem sofort."""
+    params = BatteryLoadFollowParams.from_frame({**LF, "max_kw": 3.0})
+    run = _run(setpoint_kw=2.0, params=params)
+    run.last_write_at = 1000.0
+    n = int(BATTERY_LOAD_FOLLOW_MIN_WRITE_INTERVAL_S / STEP)
+    out = _feed(run, [1.0] * (n + 1), t0=1000.0)
+    assert out[:n] == [None] * n and out[n] == 1.0
+
+    run = _run(setpoint_kw=2.0, params=params)
+    run.last_write_at = 1000.0
+    out = _feed(run, [-0.2] * 5, t0=1000.0)
+    assert out[-1] == 0.0
 
 
 def test_between_stop_threshold_and_minimum_holds_the_minimum():
