@@ -26,7 +26,10 @@ Regeln:
     Fenster beginnt neu.
   * Schreibt über `_apply_battery_setpoint` — Consent, Write-Breaker und
     Clamp gelten. Ein Write nur bei einer Änderung ab
-    `BATTERY_LOAD_FOLLOW_WRITE_STEP_KW`.
+    `BATTERY_LOAD_FOLLOW_WRITE_STEP_KW` und frühestens
+    `BATTERY_LOAD_FOLLOW_MIN_WRITE_INTERVAL_S` nach dem letzten Write
+    (Schreibverschleiß, backend#388) — das Anhalten auf Setpoint 0
+    schreibt immer sofort.
   * Jedes Akku-Kommando ohne ``load_follow``, AI aus und der Lease-Ablauf
     beenden den Regler. Ohne Erneuerung nach
     `BATTERY_LOAD_FOLLOW_REFRESH_TIMEOUT_S` schreibt er ``passive`` und
@@ -52,7 +55,11 @@ BATTERY_LOAD_FOLLOW_AVG_S = 60.0
 # Hysterese über der Stopp-Schwelle für den Wiederanlauf.
 BATTERY_LOAD_FOLLOW_START_BUFFER_KW = 0.1
 BATTERY_LOAD_FOLLOW_STEP_KW = 0.05
-BATTERY_LOAD_FOLLOW_WRITE_STEP_KW = 0.1
+# Schreibverschleiß (backend#388, Feld 2026-12-03: 72 Nachführ-Writes an
+# einem Tag bei 0,1 kW): gröbere Schritte und ein Mindestabstand. Dazwischen
+# kann bis zu ein Schritt Akku-Leistung am Haushalt vorbei fließen.
+BATTERY_LOAD_FOLLOW_WRITE_STEP_KW = 0.3
+BATTERY_LOAD_FOLLOW_MIN_WRITE_INTERVAL_S = 180.0
 # Das Backend erneuert die Freigabe jeden Solver-Tick (15 min).
 BATTERY_LOAD_FOLLOW_REFRESH_TIMEOUT_S = 3600.0
 BATTERY_LOAD_FOLLOW_WRITE_RETRY_S = 60.0
@@ -98,6 +105,7 @@ class BatteryLoadFollowRun:
     samples: list[tuple[float, float]] = field(default_factory=list)
     series_since: float | None = None  # Beginn der lückenlosen Messreihe
     retry_at: float = 0.0
+    last_write_at: float = 0.0  # letzter Setpoint-Write (Start oder Regler)
 
     @property
     def running(self) -> bool:
@@ -159,9 +167,11 @@ def decide_discharge(
     if mean < p.stop_below_kw:
         return 0.0
     target = _grid(min(max(mean, p.min_kw), p.max_kw))
-    if abs(target - current) >= BATTERY_LOAD_FOLLOW_WRITE_STEP_KW - 1e-9:
-        return target
-    return None
+    if abs(target - current) < BATTERY_LOAD_FOLLOW_WRITE_STEP_KW - 1e-9:
+        return None
+    if now - run.last_write_at < BATTERY_LOAD_FOLLOW_MIN_WRITE_INTERVAL_S - 1e-9:
+        return None
+    return target
 
 
 class BatteryLoadFollowMixin:
@@ -201,6 +211,7 @@ class BatteryLoadFollowMixin:
                     device_id, "discharge", -target,
                 ):
                     run.setpoint_kw = target
+                    run.last_write_at = time.time()
             return
         setpoint_kw = _grid(max(0.0, min(setpoint_kw, params.max_kw)))
         mode = "discharge" if setpoint_kw > 0.0 else "freeze"
@@ -212,6 +223,7 @@ class BatteryLoadFollowMixin:
             return
         runs[device_id] = BatteryLoadFollowRun(
             params=params, refreshed_at=time.time(), setpoint_kw=setpoint_kw,
+            last_write_at=time.time(),
         )
         _LOGGER.warning(
             "battery load_follow: lokale Lastfolge für %s gestartet "
@@ -299,3 +311,4 @@ class BatteryLoadFollowMixin:
             run.retry_at = now + BATTERY_LOAD_FOLLOW_WRITE_RETRY_S
             return
         run.setpoint_kw = target
+        run.last_write_at = now
